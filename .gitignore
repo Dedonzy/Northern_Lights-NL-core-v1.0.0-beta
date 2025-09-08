@@ -1,0 +1,31 @@
+# Ignore virtual environments
+.venv/
+
+# Ignore build output
+build/
+bin/
+out/
+*.o
+*.obj
+*.exe
+*.log
+*.a
+*.so
+*.dll
+*.dSYM/
+*.pch
+
+# Ignore local configuration files
+.vscode/
+
+# Ignore generated files
+CMakeFiles/
+CMakeCache.txt
+Makefile
+cmake_install.cmake
+compile_commands.json
+
+# Ignore system files
+.DS_Store
+Thumbs.db
+config/
