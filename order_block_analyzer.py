@@ -456,8 +456,43 @@ class OrderBlockAnalyzer:
                     ob_data['strength'] = strength
 
                     order_blocks.append(OrderBlockDetection(**ob_data))
-            
-        return order_blocks
+
+        # Remove duplicates based on timestamp and zone overlap
+        unique_order_blocks = []
+        for ob in order_blocks:
+            is_duplicate = False
+            for existing_ob in unique_order_blocks:
+                # Check if same timestamp (exact duplicate)
+                if ob.timestamp == existing_ob.timestamp:
+                    is_duplicate = True
+                    break
+
+                # Check if zones overlap significantly (>80% overlap)
+                overlap_top = min(ob.top, existing_ob.top)
+                overlap_bottom = max(ob.bottom, existing_ob.bottom)
+
+                if overlap_bottom < overlap_top:  # There is overlap
+                    overlap_height = overlap_top - overlap_bottom
+                    ob_height = ob.top - ob.bottom
+                    existing_height = existing_ob.top - existing_ob.bottom
+
+                    # Calculate overlap percentage
+                    overlap_pct = overlap_height / min(ob_height, existing_height)
+
+                    if overlap_pct > 0.8:  # 80% overlap threshold
+                        # Keep the one with higher score
+                        if ob.score <= existing_ob.score:
+                            is_duplicate = True
+                            break
+                        else:
+                            # Remove the existing one and add this better one
+                            unique_order_blocks.remove(existing_ob)
+                            break
+
+            if not is_duplicate:
+                unique_order_blocks.append(ob)
+
+        return unique_order_blocks
     
     def validate_order_blocks(self, order_blocks: List[OrderBlockDetection], 
                             candles: List, current_idx: int) -> List[OrderBlockDetection]:

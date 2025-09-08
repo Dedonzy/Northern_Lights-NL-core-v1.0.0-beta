@@ -172,13 +172,13 @@ class BacktestingEngine:
         cvd_signal = cvd_trend.get('signal', 'hold')
         cvd_strength = cvd_trend.get('strength', 0)
         
-        # Order Block Analysis
+        # Order Block Analysis - More lenient proximity check
         nearby_obs = []
         for ob in order_blocks:
             if ob.strength in ['Valid', 'Medium', 'Strong']:
-                # Check if price is near OB zone
-                if (current_price >= ob.bottom * 0.995 and 
-                    current_price <= ob.top * 1.005):
+                # Check if price is near OB zone (within 2%)
+                if (current_price >= ob.bottom * 0.98 and
+                    current_price <= ob.top * 1.02):
                     nearby_obs.append(ob)
         
         # Signal generation logic
@@ -187,25 +187,51 @@ class BacktestingEngine:
         ob_score = 0
         cvd_confirmation = False
         
-        # CVD-based signals
-        if cvd_signal == 'buy' and cvd_strength > 0.3:
-            signal_strength += 2
-            signal = 'BUY'
-            cvd_confirmation = True
-        elif cvd_signal == 'sell' and cvd_strength > 0.3:
-            signal_strength -= 2
-            signal = 'SELL'
-            cvd_confirmation = True
-        
-        # Order Block confluence
+        # Price action signals (when CVD is not available)
+        if cvd_strength == 0:  # No volume data available (forex)
+            # Use price action instead
+            recent_candles = candles[max(0, current_idx-5):current_idx+1]
+            if len(recent_candles) >= 3:
+                price_momentum = (recent_candles[-1].close - recent_candles[0].close) / recent_candles[0].close
+
+                if price_momentum > 0.002:  # 0.2% upward momentum
+                    signal_strength += 1
+                    signal = 'BUY'
+                    cvd_confirmation = True
+                elif price_momentum < -0.002:  # 0.2% downward momentum
+                    signal_strength -= 1
+                    signal = 'SELL'
+                    cvd_confirmation = True
+        else:
+            # CVD-based signals (More lenient)
+            if cvd_signal == 'buy' and cvd_strength > 0.2:  # Reduced threshold
+                signal_strength += 2
+                signal = 'BUY'
+                cvd_confirmation = True
+            elif cvd_signal == 'sell' and cvd_strength > 0.2:  # Reduced threshold
+                signal_strength -= 2
+                signal = 'SELL'
+                cvd_confirmation = True
+
+        # Order Block confluence (Primary signals)
         if nearby_obs:
             best_ob = max(nearby_obs, key=lambda x: x.score)
             ob_score = best_ob.score
-            
-            if best_ob.ob_type == 'Bullish' and signal == 'BUY':
-                signal_strength += 1
-            elif best_ob.ob_type == 'Bearish' and signal == 'SELL':
-                signal_strength += 1
+
+            # Order Block can generate signals independently
+            if best_ob.ob_type.upper() == 'BULLISH':
+                if signal == 'BUY':
+                    signal_strength += 2  # Strong confluence
+                else:
+                    signal_strength += 3  # Order Block primary signal
+                    signal = 'BUY'
+
+            elif best_ob.ob_type.upper() == 'BEARISH':
+                if signal == 'SELL':
+                    signal_strength -= 2  # Strong confluence
+                else:
+                    signal_strength -= 3  # Order Block primary signal
+                    signal = 'SELL'
         
         # Final signal determination
         if signal_strength >= 2:
@@ -418,8 +444,8 @@ class BacktestingEngine:
                 # Generate trading signal
                 signal = self.generate_trading_signals(current_candles, cvd_analysis, order_blocks, i)
 
-                # Execute trades based on signal
-                if signal and signal.get('signal') not in ['HOLD', 'WAIT'] and not self.position:
+                # Execute trades based on signal (more lenient)
+                if signal and signal.get('signal') not in ['HOLD', 'WAIT'] and abs(signal.get('strength', 0)) >= 1 and not self.position:
                     # Open new position
                     trade = self.execute_trade(signal, current_candles, i)
                     if trade:
@@ -567,7 +593,7 @@ async def run_backtest(start_date: str = None, end_date: str = None,
         if not current_trade:
             signal = engine.generate_trading_signals(candles, cvd_analysis, validated_obs, i)
             
-            if signal['signal'] != 'HOLD' and signal['strength'] >= 1:
+            if signal['signal'] != 'HOLD' and abs(signal['strength']) >= 1:
                 current_trade = engine.execute_trade(signal, candles, i)
                 
                 if current_trade:

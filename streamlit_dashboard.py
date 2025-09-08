@@ -842,7 +842,7 @@ def order_blocks_tab():
 
                     # Get extended historical data
                     reader = DualSourceReader(config)
-                    historical_candles = await reader.read_data_smart(symbol)
+                    historical_candles = asyncio.run(reader.read_data_smart(symbol))
 
                     if len(historical_candles) > 100:
                         # Analyze historical Order Blocks
