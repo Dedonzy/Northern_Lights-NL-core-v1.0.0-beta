@@ -27,6 +27,15 @@ class OrderBlockDetection:
     entry_price: float
     strength: str
     confluence_factors: List[str]
+    status: str = "ACTIVE"  # ACTIVE, DISRESPECTED, PARTIALLY_FILLED
+    disrespect_time: str = None
+    disrespect_price: float = None
+    # Trading levels
+    stop_loss: float = None
+    take_profit_1: float = None
+    take_profit_2: float = None
+    take_profit_3: float = None
+    risk_pips: float = None
 
 
 class OrderBlockAnalyzer:
@@ -492,9 +501,91 @@ class OrderBlockAnalyzer:
             if not is_duplicate:
                 unique_order_blocks.append(ob)
 
+        # Check Order Block status (respect/disrespect)
+        unique_order_blocks = self._check_order_block_status(unique_order_blocks, candles)
+
+        # Calculate trading levels (entry, stop loss, take profits)
+        unique_order_blocks = self._calculate_trading_levels(unique_order_blocks)
+
         return unique_order_blocks
-    
-    def validate_order_blocks(self, order_blocks: List[OrderBlockDetection], 
+
+    def _check_order_block_status(self, order_blocks: List[OrderBlockDetection], candles: List) -> List[OrderBlockDetection]:
+        """Check if Order Blocks have been respected or disrespected."""
+        for ob in order_blocks:
+            # Find the Order Block candle index
+            ob_index = None
+            for i, candle in enumerate(candles):
+                if candle.timestamp == ob.timestamp:
+                    ob_index = i
+                    break
+
+            if ob_index is None or ob_index >= len(candles) - 1:
+                continue
+
+            # Check subsequent candles for disrespect
+            for i in range(ob_index + 1, len(candles)):
+                candle = candles[i]
+
+                if ob.ob_type.upper() == 'BULLISH':
+                    # Bullish Order Block disrespected if price closes below the zone
+                    if candle.close < ob.bottom:
+                        ob.status = "DISRESPECTED"
+                        ob.disrespect_time = candle.timestamp
+                        ob.disrespect_price = candle.close
+                        break
+                    # Partially filled if price touched the zone
+                    elif candle.low <= ob.entry_price and ob.status == "ACTIVE":
+                        ob.status = "PARTIALLY_FILLED"
+
+                elif ob.ob_type.upper() == 'BEARISH':
+                    # Bearish Order Block disrespected if price closes above the zone
+                    if candle.close > ob.top:
+                        ob.status = "DISRESPECTED"
+                        ob.disrespect_time = candle.timestamp
+                        ob.disrespect_price = candle.close
+                        break
+                    # Partially filled if price touched the zone
+                    elif candle.high >= ob.entry_price and ob.status == "ACTIVE":
+                        ob.status = "PARTIALLY_FILLED"
+
+        return order_blocks
+
+    def _calculate_trading_levels(self, order_blocks: List[OrderBlockDetection]) -> List[OrderBlockDetection]:
+        """Calculate trading levels (stop loss, take profits) for Order Blocks."""
+        for ob in order_blocks:
+            # Determine pip value based on symbol
+            symbol = self.config.symbol if hasattr(self.config, 'symbol') else 'EUR/USD'
+            pip_value = 0.01 if 'JPY' in symbol else 0.0001  # JPY pairs have different pip value
+
+            if ob.ob_type.upper() == 'BULLISH':
+                # Bullish Order Block: Stop Loss 3 pips below bottom zone
+                ob.stop_loss = ob.bottom - (3 * pip_value)
+                # Risk calculation
+                risk = ob.entry_price - ob.stop_loss
+
+                # Profit Targets (1:2, 1:3, 1:4 Risk:Reward)
+                ob.take_profit_1 = ob.entry_price + (risk * 2)  # 1:2 R:R
+                ob.take_profit_2 = ob.entry_price + (risk * 3)  # 1:3 R:R
+                ob.take_profit_3 = ob.entry_price + (risk * 4)  # 1:4 R:R
+
+            elif ob.ob_type.upper() == 'BEARISH':
+                # Bearish Order Block: Stop Loss 3 pips above top zone
+                ob.stop_loss = ob.top + (3 * pip_value)
+                # Risk calculation
+                risk = ob.stop_loss - ob.entry_price
+
+                # Profit Targets (1:2, 1:3, 1:4 Risk:Reward)
+                ob.take_profit_1 = ob.entry_price - (risk * 2)  # 1:2 R:R
+                ob.take_profit_2 = ob.entry_price - (risk * 3)  # 1:3 R:R
+                ob.take_profit_3 = ob.entry_price - (risk * 4)  # 1:4 R:R
+
+            # Calculate risk in pips
+            risk = abs(ob.entry_price - ob.stop_loss)
+            ob.risk_pips = risk / pip_value
+
+        return order_blocks
+
+    def validate_order_blocks(self, order_blocks: List[OrderBlockDetection],
                             candles: List, current_idx: int) -> List[OrderBlockDetection]:
         """Validate Order Blocks against current price action."""
         if current_idx >= len(candles):

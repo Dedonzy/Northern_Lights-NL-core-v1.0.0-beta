@@ -412,23 +412,59 @@ def display_trading_signals(cvd_analysis, current_price, candles, order_blocks=N
 
     # Order Block signals (Primary - highest priority)
     if order_blocks:
+        # Find the closest and highest quality Order Block
+        closest_ob = None
+        closest_distance = float('inf')
+
         for ob in order_blocks:
-            # Check if price is near Order Block (within 1%)
+            # Check distance to Order Block
             ob_distance = abs(current_price - ob.entry_price) / current_price
 
-            if ob_distance < 0.01:  # Within 1% of Order Block
-                if ob.ob_type == 'BULLISH' and current_price <= ob.entry_price * 1.002:
-                    ob_signal = 'buy'
-                    best_ob = ob
-                    signal_strength += 3  # Strong signal from Order Block
-                    reasons.append(f"🎯 BULLISH ORDER BLOCK (Score: {ob.score:.1f}) - {', '.join(ob.confluence_factors)}")
-                    break
-                elif ob.ob_type == 'BEARISH' and current_price >= ob.entry_price * 0.998:
-                    ob_signal = 'sell'
-                    best_ob = ob
-                    signal_strength -= 3  # Strong signal from Order Block
-                    reasons.append(f"🎯 BEARISH ORDER BLOCK (Score: {ob.score:.1f}) - {', '.join(ob.confluence_factors)}")
-                    break
+            # Prioritize by quality score and proximity
+            quality_score = ob.score * (1 / (ob_distance + 0.001))  # Avoid division by zero
+
+            if ob_distance < 0.05:  # Within 5% of Order Block (more lenient)
+                if closest_ob is None or quality_score > closest_ob['quality']:
+                    closest_ob = {
+                        'ob': ob,
+                        'distance': ob_distance,
+                        'quality': quality_score
+                    }
+
+        # Generate signal from best Order Block
+        if closest_ob:
+            ob = closest_ob['ob']
+            distance = closest_ob['distance']
+
+            if ob.ob_type.upper() == 'BULLISH':
+                ob_signal = 'buy'
+                best_ob = ob
+                # Signal strength based on proximity and quality
+                if distance < 0.01:  # Very close (within 1%)
+                    signal_strength += 3
+                elif distance < 0.02:  # Close (within 2%)
+                    signal_strength += 2
+                else:  # Moderate distance (within 5%)
+                    signal_strength += 1
+                reasons.append(f"🎯 BULLISH ORDER BLOCK (Score: {ob.score:.1f}, Distance: {distance:.1%}) - {', '.join(ob.confluence_factors) if ob.confluence_factors else 'Strong Zone'}")
+
+            elif ob.ob_type.upper() == 'BEARISH':
+                ob_signal = 'sell'
+                best_ob = ob
+                # Signal strength based on proximity and quality
+                if distance < 0.01:  # Very close (within 1%)
+                    signal_strength -= 3
+                elif distance < 0.02:  # Close (within 2%)
+                    signal_strength -= 2
+                else:  # Moderate distance (within 5%)
+                    signal_strength -= 1
+                reasons.append(f"🎯 BEARISH ORDER BLOCK (Score: {ob.score:.1f}, Distance: {distance:.1%}) - {', '.join(ob.confluence_factors) if ob.confluence_factors else 'Strong Zone'}")
+
+        # If no close Order Blocks, mention the nearest one
+        if not closest_ob and order_blocks:
+            nearest_ob = min(order_blocks, key=lambda x: abs(current_price - x.entry_price) / current_price)
+            nearest_distance = abs(current_price - nearest_ob.entry_price) / current_price
+            reasons.append(f"📍 Nearest Order Block: {nearest_ob.ob_type} at {nearest_distance:.1%} distance (Score: {nearest_ob.score:.1f})")
 
     # CVD signals (Secondary)
     if trend['signal'] == 'buy' and trend['strength'] > 0.3:
@@ -455,6 +491,38 @@ def display_trading_signals(cvd_analysis, current_price, candles, order_blocks=N
     elif stats['negative_delta_pct'] > 60:
         signal_strength -= 1
         reasons.append(f"❌ Strong selling pressure ({stats['negative_delta_pct']:.1f}%)")
+
+    # Price action fallback signals (when CVD and Order Blocks are weak)
+    if abs(signal_strength) < 2:  # Only if we don't have strong signals already
+        # Calculate recent price momentum
+        if len(candles) >= 10:
+            recent_candles = candles[-10:]
+            price_change = (recent_candles[-1].close - recent_candles[0].close) / recent_candles[0].close
+
+            # Strong momentum signals
+            if price_change > 0.02:  # 2% upward momentum
+                signal_strength += 1
+                reasons.append(f"📈 Strong upward momentum ({price_change:.1%} in 10 periods)")
+            elif price_change < -0.02:  # 2% downward momentum
+                signal_strength -= 1
+                reasons.append(f"📉 Strong downward momentum ({price_change:.1%} in 10 periods)")
+
+            # Volatility-based signals
+            recent_highs = [c.high for c in recent_candles]
+            recent_lows = [c.low for c in recent_candles]
+            volatility = (max(recent_highs) - min(recent_lows)) / current_price
+
+            if volatility > 0.05:  # High volatility (>5%)
+                # Check if we're near recent highs or lows for breakout signals
+                near_high = (current_price - max(recent_highs)) / current_price > -0.01  # Within 1% of recent high
+                near_low = (min(recent_lows) - current_price) / current_price > -0.01   # Within 1% of recent low
+
+                if near_high and price_change > 0:
+                    signal_strength += 1
+                    reasons.append("🚀 Breakout above recent highs detected")
+                elif near_low and price_change < 0:
+                    signal_strength -= 1
+                    reasons.append("💥 Breakdown below recent lows detected")
 
     # Determine recommendation
     if signal_strength >= 2:
@@ -487,29 +555,41 @@ def display_trading_signals(cvd_analysis, current_price, candles, order_blocks=N
         <h2>{color} Trading Recommendation: <span class="{css_class}">{recommendation}</span></h2>
         <p><strong>Signal Strength:</strong> {signal_strength}/3</p>
         <p><strong>Current Price:</strong> ${current_price:,.2f}</p>
-        <p><strong>Confidence:</strong> {entry_data['confidence']}</p>
+        <p><strong>Confidence:</strong> {entry_data.get('confidence', 'WAIT')}</p>
     </div>
     """, unsafe_allow_html=True)
 
     # Display Entry Levels
-    if entry_data['direction'] != 'HOLD':
-        st.subheader(f"🎯 {entry_data['direction']} TRADE SETUP")
+    if entry_data.get('direction', 'HOLD') != 'HOLD':
+        st.subheader(f"🎯 {entry_data.get('direction', 'UNKNOWN')} TRADE SETUP")
 
         col1, col2 = st.columns(2)
 
         with col1:
             st.markdown("**📍 Entry Details:**")
-            st.write(f"**Direction:** {entry_data['direction']}")
-            st.write(f"**Entry Price:** ${entry_data['entry_price']:,.2f}")
-            st.write(f"**Entry Type:** {entry_data['entry_type']}")
-            st.write(f"**Position Size:** {entry_data['position_size']}")
+            st.write(f"**Direction:** {entry_data.get('direction', 'N/A')}")
+            if entry_data.get('entry_price'):
+                st.write(f"**Entry Price:** ${entry_data['entry_price']:,.2f}")
+            else:
+                st.write(f"**Entry Price:** N/A")
+            st.write(f"**Entry Type:** {entry_data.get('entry_type', 'N/A')}")
+            st.write(f"**Position Size:** {entry_data.get('position_size', 'N/A')}")
 
         with col2:
             st.markdown("**🛡️ Risk Management:**")
-            st.write(f"**Stop Loss:** ${entry_data['stop_loss']:,.2f}")
-            st.write(f"**Take Profit 1:** ${entry_data['take_profit_1']:,.2f}")
-            st.write(f"**Take Profit 2:** ${entry_data['take_profit_2']:,.2f}")
-            st.write(f"**Risk:Reward:** {entry_data['risk_reward']}")
+            if entry_data.get('stop_loss'):
+                st.write(f"**Stop Loss:** ${entry_data['stop_loss']:,.2f}")
+            else:
+                st.write(f"**Stop Loss:** N/A")
+            if entry_data.get('take_profit_1'):
+                st.write(f"**Take Profit 1:** ${entry_data['take_profit_1']:,.2f}")
+            else:
+                st.write(f"**Take Profit 1:** N/A")
+            if entry_data.get('take_profit_2'):
+                st.write(f"**Take Profit 2:** ${entry_data['take_profit_2']:,.2f}")
+            else:
+                st.write(f"**Take Profit 2:** N/A")
+            st.write(f"**Risk:Reward:** {entry_data.get('risk_reward', 'N/A')}")
 
         # Key levels
         st.markdown("**📊 Key Levels:**")
@@ -779,8 +859,26 @@ def live_analysis_tab():
 
 
 def order_blocks_tab():
-    """Order Block analysis tab."""
-    st.header("🎯 Order Block Analysis")
+    """Order Block analysis tab with multi-pair support."""
+    st.header("🎯 Multi-Pair Order Block Analysis")
+
+    # Analysis mode selection
+    analysis_mode = st.radio(
+        "Analysis Mode",
+        ["🔍 Single Pair Analysis", "📊 Multi-Pair Scanner"],
+        horizontal=True,
+        help="Choose between analyzing one pair or scanning multiple pairs simultaneously"
+    )
+
+    if analysis_mode == "🔍 Single Pair Analysis":
+        single_pair_analysis()
+    else:
+        multi_pair_scanner()
+
+
+def single_pair_analysis():
+    """Single pair Order Block analysis (original functionality)."""
+    st.subheader("🔍 Single Pair Analysis")
 
     # Configuration
     col1, col2, col3 = st.columns(3)
@@ -790,7 +888,7 @@ def order_blocks_tab():
         market_type = st.selectbox(
             "Market Type",
             ["Cryptocurrency", "Forex"],
-            key="ob_market"
+            key="single_ob_market"
         )
 
     with col2:
@@ -816,7 +914,7 @@ def order_blocks_tab():
             ]
             st.info("🔵 **Source**: TwelveData")
 
-        symbol = st.selectbox("Symbol", symbol_options, key="ob_symbol")
+        symbol = st.selectbox("Symbol", symbol_options, key="single_ob_symbol")
 
     with col3:
         interval_options = [
@@ -928,9 +1026,22 @@ def order_blocks_tab():
     st.divider()
 
     # Current Order Block Analysis
-    st.subheader("🔍 Current Order Block Analysis")
+    st.subheader("🔍 Live Order Block Analysis")
 
-    if st.button("🔍 Analyze Current Order Blocks", type="primary"):
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        analyze_live_obs = st.button("🔍 Analyze Live Order Blocks", type="primary")
+
+    with col2:
+        auto_refresh = st.checkbox("🔄 Auto-refresh (30s)", value=False)
+
+    # Auto-refresh logic
+    if auto_refresh:
+        import time
+        time.sleep(30)
+        st.rerun()
+
+    if analyze_live_obs:
         with st.spinner(f"Detecting Order Blocks for {symbol}..."):
             try:
                 # Load configuration and run dual source analysis
@@ -961,10 +1072,23 @@ def order_blocks_tab():
                     st.success(f"✅ Found {len(order_blocks)} active Order Blocks")
                     st.info(f"📊 **Current Price**: ${current_price:,.2f} | **Data Source**: {data_source.upper()}")
 
-                    # Display Order Blocks
+                    # Display Order Blocks with status
                     for i, ob in enumerate(order_blocks[:10], 1):
                         ob_type_emoji = "🟢" if ob.ob_type.lower() == "bullish" else "🔴"
-                        with st.expander(f"{ob_type_emoji} Order Block #{i} - {ob.ob_type.upper()} ({ob.strength})"):
+
+                        # Status emoji and color
+                        status_info = ""
+                        if hasattr(ob, 'status'):
+                            if ob.status == "ACTIVE":
+                                status_info = "✅ ACTIVE"
+                            elif ob.status == "DISRESPECTED":
+                                status_info = "❌ DISRESPECTED"
+                            elif ob.status == "PARTIALLY_FILLED":
+                                status_info = "⚡ PARTIALLY FILLED"
+                        else:
+                            status_info = "✅ ACTIVE"  # Default for older Order Blocks
+
+                        with st.expander(f"{ob_type_emoji} Order Block #{i} - {ob.ob_type.upper()} ({ob.strength}) | {status_info}"):
                             col1, col2, col3 = st.columns(3)
 
                             with col1:
@@ -986,6 +1110,42 @@ def order_blocks_tab():
                                 st.metric("Zone Bottom", f"${ob.bottom:,.5f}")
                                 st.write(f"**Entry:** ${ob.entry_price:,.5f}")
 
+                                # Display trading levels (use pre-calculated values if available)
+                                st.write("---")
+                                st.write("**🎯 TRADING SETUP:**")
+                                st.success(f"**Entry:** ${ob.entry_price:,.5f}")
+
+                                if hasattr(ob, 'stop_loss') and ob.stop_loss:
+                                    st.error(f"**Stop Loss:** ${ob.stop_loss:,.5f} (-3 pips)")
+                                    st.info(f"**TP1 (1:2):** ${ob.take_profit_1:,.5f}")
+                                    st.info(f"**TP2 (1:3):** ${ob.take_profit_2:,.5f}")
+                                    st.info(f"**TP3 (1:4):** ${ob.take_profit_3:,.5f}")
+                                    st.write(f"**Risk:** {ob.risk_pips:.1f} pips")
+                                else:
+                                    # Fallback calculation if not pre-calculated
+                                    pip_value = 0.01 if 'JPY' in symbol else 0.0001
+
+                                    if ob.ob_type.upper() == 'BULLISH':
+                                        stop_loss = ob.bottom - (3 * pip_value)
+                                        risk = ob.entry_price - stop_loss
+                                        tp1 = ob.entry_price + (risk * 2)
+                                        tp2 = ob.entry_price + (risk * 3)
+                                        tp3 = ob.entry_price + (risk * 4)
+                                    else:  # BEARISH
+                                        stop_loss = ob.top + (3 * pip_value)
+                                        risk = stop_loss - ob.entry_price
+                                        tp1 = ob.entry_price - (risk * 2)
+                                        tp2 = ob.entry_price - (risk * 3)
+                                        tp3 = ob.entry_price - (risk * 4)
+
+                                    risk_pips = risk / pip_value
+
+                                    st.error(f"**Stop Loss:** ${stop_loss:,.5f} (-3 pips)")
+                                    st.info(f"**TP1 (1:2):** ${tp1:,.5f}")
+                                    st.info(f"**TP2 (1:3):** ${tp2:,.5f}")
+                                    st.info(f"**TP3 (1:4):** ${tp3:,.5f}")
+                                    st.write(f"**Risk:** {risk_pips:.1f} pips")
+
                                 # Zone quality assessment
                                 zone_height = ob.top - ob.bottom
                                 zone_percent = (zone_height / current_price) * 100
@@ -999,6 +1159,20 @@ def order_blocks_tab():
                             with col3:
                                 st.write(f"**Time:** {ob.timestamp}")
                                 st.write(f"**Zone Height:** ${zone_height:,.5f}")
+
+                                # Order Block Status Information
+                                if hasattr(ob, 'status'):
+                                    if ob.status == "ACTIVE":
+                                        st.success("**Status:** ✅ ACTIVE")
+                                    elif ob.status == "DISRESPECTED":
+                                        st.error("**Status:** ❌ DISRESPECTED")
+                                        if hasattr(ob, 'disrespect_time') and ob.disrespect_time:
+                                            st.write(f"**Disrespected:** {ob.disrespect_time}")
+                                            st.write(f"**Break Price:** ${ob.disrespect_price:,.5f}")
+                                    elif ob.status == "PARTIALLY_FILLED":
+                                        st.warning("**Status:** ⚡ PARTIALLY FILLED")
+                                else:
+                                    st.success("**Status:** ✅ ACTIVE")
 
                                 # Enhanced confluence factors display
                                 if hasattr(ob, 'confluence_factors') and ob.confluence_factors:
@@ -1218,6 +1392,408 @@ def backtesting_tab():
     - Real trading involves additional costs and market impact
     - Use backtesting results as guidance, not guarantees
     """)
+
+
+def multi_pair_scanner():
+    """Multi-pair Order Block scanner."""
+    st.subheader("📊 Multi-Pair Order Block Scanner")
+
+    # Configuration
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        # Market selection
+        market_type = st.selectbox(
+            "Market Type",
+            ["Cryptocurrency", "Forex", "Mixed"],
+            key="multi_ob_market",
+            help="Choose market type for multi-pair analysis"
+        )
+
+    with col2:
+        # Timeframe selection
+        interval_options = [
+            "1h", "2h", "4h", "6h", "8h", "12h",  # Intraday timeframes
+            "1d", "3d", "1w"  # Swing timeframes
+        ]
+        interval = st.selectbox(
+            "Timeframe",
+            interval_options,
+            index=2,  # Default to 4h
+            key="multi_ob_interval",
+            help="Select timeframe for multi-pair analysis"
+        )
+
+    with col3:
+        # Quality filter
+        min_score = st.slider(
+            "Minimum Score",
+            min_value=1.0,
+            max_value=10.0,
+            value=3.0,
+            step=0.5,
+            key="multi_min_score",
+            help="Filter Order Blocks by minimum confluence score"
+        )
+
+    # Pair selection
+    st.subheader("🎯 Select Trading Pairs")
+
+    if market_type == "Cryptocurrency":
+        default_pairs = [
+            "BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT",
+            "DOTUSDT", "LINKUSDT", "AVAXUSDT", "MATICUSDT"
+        ]
+        all_crypto_pairs = [
+            "BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT",
+            "DOTUSDT", "LINKUSDT", "AVAXUSDT", "MATICUSDT", "ATOMUSDT", "NEARUSDT",
+            "DOGEUSDT", "SHIBUSDT", "LTCUSDT", "BCHUSDT", "ETCUSDT", "FILUSDT",
+            "UNIUSDT", "AAVEUSDT", "COMPUSDT", "MKRUSDT", "SUSHIUSDT", "CRVUSDT"
+        ]
+        st.info("🟡 **Data Source**: Binance (Free)")
+
+    elif market_type == "Forex":
+        default_pairs = [
+            "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD"
+        ]
+        all_forex_pairs = [
+            "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
+            "EUR/GBP", "EUR/JPY", "GBP/JPY", "EUR/AUD", "GBP/AUD", "AUD/JPY",
+            "EUR/CAD", "GBP/CAD", "USD/SGD", "USD/NOK", "USD/SEK", "EUR/NOK"
+        ]
+        st.info("🔵 **Data Source**: TwelveData (Your API)")
+
+    else:  # Mixed
+        default_pairs = [
+            "BTCUSDT", "ETHUSDT", "EUR/USD", "GBP/USD", "USD/JPY", "ADAUSDT"
+        ]
+        all_crypto_pairs = [
+            "BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT",
+            "DOTUSDT", "LINKUSDT", "AVAXUSDT", "MATICUSDT"
+        ]
+        all_forex_pairs = [
+            "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD"
+        ]
+        st.info("🔄 **Data Sources**: Binance (Crypto) + TwelveData (Forex)")
+
+    # Pair selection interface
+    col1, col2 = st.columns([2, 1])
+
+    with col1:
+        if market_type == "Mixed":
+            # For mixed mode, combine both lists
+            all_pairs = all_crypto_pairs + all_forex_pairs
+        elif market_type == "Cryptocurrency":
+            all_pairs = all_crypto_pairs
+        else:
+            all_pairs = all_forex_pairs
+
+        selected_pairs = st.multiselect(
+            "Select Trading Pairs",
+            options=all_pairs,
+            default=default_pairs,
+            key="multi_selected_pairs",
+            help="Select multiple pairs for simultaneous analysis"
+        )
+
+    with col2:
+        st.write("**Quick Selection:**")
+        st.info("💡 **Tip**: Use Ctrl+Click to select/deselect multiple pairs in the dropdown above")
+
+        # Show current selection count
+        if selected_pairs:
+            st.success(f"✅ {len(selected_pairs)} pairs selected")
+        else:
+            st.warning("⚠️ No pairs selected")
+
+    # Analysis controls
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        analyze_multi = st.button("🚀 Analyze All Pairs", type="primary", key="analyze_multi_pairs")
+
+    with col2:
+        auto_refresh_multi = st.checkbox("🔄 Auto-refresh (60s)", key="multi_auto_refresh", help="Auto-refresh every 60 seconds")
+
+    with col3:
+        show_details = st.checkbox("📋 Show Details", value=True, key="show_details", help="Show detailed Order Block information")
+
+    # Auto-refresh logic
+    if auto_refresh_multi:
+        import time
+        time.sleep(60)
+        st.rerun()
+
+    # Multi-pair analysis
+    if analyze_multi and selected_pairs:
+        analyze_multiple_pairs(selected_pairs, interval, min_score, show_details)
+    elif analyze_multi and not selected_pairs:
+        st.warning("⚠️ Please select at least one trading pair to analyze")
+
+
+def analyze_multiple_pairs(selected_pairs, interval, min_score, show_details):
+    """Analyze multiple trading pairs for Order Blocks."""
+    st.subheader(f"🔍 Analyzing {len(selected_pairs)} Trading Pairs")
+
+    # Progress tracking
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+
+    # Results storage
+    all_results = []
+    failed_pairs = []
+
+    # Analyze each pair
+    for i, symbol in enumerate(selected_pairs):
+        try:
+            # Update progress
+            progress = (i + 1) / len(selected_pairs)
+            progress_bar.progress(progress)
+            status_text.text(f"Analyzing {symbol}... ({i+1}/{len(selected_pairs)})")
+
+            # Load configuration
+            config = TradingConfig.load_from_toml('config/config.toml')
+            config.symbol = symbol
+            config.interval = interval
+
+            # Get market data
+            reader = DualSourceReader(config)
+            candles = asyncio.run(reader.read_data_smart(symbol))
+
+            if not candles or len(candles) < 50:
+                failed_pairs.append(f"{symbol} (insufficient data)")
+                continue
+
+            # Analyze Order Blocks
+            analyzer = OrderBlockAnalyzer(config)
+            order_blocks = analyzer.detect_order_blocks(candles)
+
+            # Filter by minimum score
+            quality_obs = [ob for ob in order_blocks if ob.score >= min_score]
+
+            # Store results
+            if quality_obs:
+                current_price = candles[-1].close
+
+                # Calculate metrics
+                bullish_count = len([ob for ob in quality_obs if ob.ob_type.lower() == 'bullish'])
+                bearish_count = len([ob for ob in quality_obs if ob.ob_type.lower() == 'bearish'])
+                avg_score = sum(ob.score for ob in quality_obs) / len(quality_obs)
+                max_score = max(ob.score for ob in quality_obs)
+
+                # Find closest Order Block
+                closest_ob = min(quality_obs, key=lambda x: abs(current_price - x.entry_price) / current_price)
+                closest_distance = abs(current_price - closest_ob.entry_price) / current_price
+
+                all_results.append({
+                    'symbol': symbol,
+                    'current_price': current_price,
+                    'total_obs': len(quality_obs),
+                    'bullish_obs': bullish_count,
+                    'bearish_obs': bearish_count,
+                    'avg_score': avg_score,
+                    'max_score': max_score,
+                    'closest_ob': closest_ob,
+                    'closest_distance': closest_distance,
+                    'order_blocks': quality_obs,
+                    'source': reader.get_optimal_source(symbol)
+                })
+
+        except Exception as e:
+            failed_pairs.append(f"{symbol} ({str(e)[:50]}...)")
+            continue
+
+    # Clear progress indicators
+    progress_bar.empty()
+    status_text.empty()
+
+    # Display results
+    if all_results:
+        display_multi_pair_results(all_results, show_details)
+    else:
+        st.warning("⚠️ No Order Blocks found meeting the criteria")
+
+    # Display failed pairs if any
+    if failed_pairs:
+        with st.expander(f"⚠️ Failed Analysis ({len(failed_pairs)} pairs)"):
+            for failed in failed_pairs:
+                st.write(f"• {failed}")
+
+
+def display_multi_pair_results(results, show_details):
+    """Display multi-pair Order Block analysis results."""
+    st.success(f"✅ Successfully analyzed {len(results)} pairs with Order Blocks")
+
+    # Summary metrics
+    col1, col2, col3, col4 = st.columns(4)
+
+    total_obs = sum(r['total_obs'] for r in results)
+    total_bullish = sum(r['bullish_obs'] for r in results)
+    total_bearish = sum(r['bearish_obs'] for r in results)
+    avg_quality = sum(r['avg_score'] for r in results) / len(results)
+
+    with col1:
+        st.metric("Total Order Blocks", total_obs)
+    with col2:
+        st.metric("🟢 Bullish", total_bullish)
+    with col3:
+        st.metric("🔴 Bearish", total_bearish)
+    with col4:
+        st.metric("⭐ Avg Quality", f"{avg_quality:.1f}")
+
+    # Sort results by closest distance (most actionable first)
+    results.sort(key=lambda x: x['closest_distance'])
+
+    # Display results in tabs
+    tab1, tab2 = st.tabs(["📊 Summary View", "📋 Detailed View"])
+
+    with tab1:
+        display_summary_view(results)
+
+    with tab2:
+        if show_details:
+            display_detailed_view(results)
+        else:
+            st.info("Enable 'Show Details' to see detailed Order Block information")
+
+
+def display_summary_view(results):
+    """Display summary view of multi-pair results."""
+    st.subheader("📊 Order Block Summary")
+
+    # Create summary table
+    summary_data = []
+    for result in results:
+        closest_ob = result['closest_ob']
+
+        # Determine signal strength
+        if result['closest_distance'] < 0.01:  # Within 1%
+            signal_strength = "🔥 VERY STRONG"
+        elif result['closest_distance'] < 0.02:  # Within 2%
+            signal_strength = "⚡ STRONG"
+        elif result['closest_distance'] < 0.05:  # Within 5%
+            signal_strength = "✨ MODERATE"
+        else:
+            signal_strength = "📍 WATCH"
+
+        # Status based on Order Block type and distance
+        if result['closest_distance'] < 0.02:
+            if closest_ob.ob_type.lower() == 'bullish':
+                status = "🟢 BUY SETUP"
+            else:
+                status = "🔴 SELL SETUP"
+        else:
+            status = "🟡 MONITOR"
+
+        summary_data.append({
+            'Symbol': result['symbol'],
+            'Price': f"${result['current_price']:,.4f}",
+            'Order Blocks': f"{result['total_obs']} (🟢{result['bullish_obs']} 🔴{result['bearish_obs']})",
+            'Best Score': f"⭐ {result['max_score']:.1f}",
+            'Closest OB': f"{closest_ob.ob_type.upper()} ({result['closest_distance']:.1%})",
+            'OB Zone': f"${closest_ob.bottom:,.4f} - ${closest_ob.top:,.4f}",
+            'Entry Price': f"${closest_ob.entry_price:,.4f}",
+            'Signal': signal_strength,
+            'Status': status,
+            'Source': result['source'].upper()
+        })
+
+    # Display as dataframe
+    import pandas as pd
+    df = pd.DataFrame(summary_data)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    # Top opportunities
+    st.subheader("🎯 Top Trading Opportunities")
+
+    # Filter for strong signals (within 2%)
+    strong_signals = [r for r in results if r['closest_distance'] < 0.02]
+
+    if strong_signals:
+        for i, result in enumerate(strong_signals[:5], 1):  # Show top 5
+            closest_ob = result['closest_ob']
+
+            with st.expander(f"#{i} {result['symbol']} - {closest_ob.ob_type.upper()} Order Block"):
+                col1, col2, col3 = st.columns(3)
+
+                with col1:
+                    st.metric("Current Price", f"${result['current_price']:,.4f}")
+                    st.metric("Entry Price", f"${closest_ob.entry_price:,.4f}")
+
+                with col2:
+                    st.metric("Distance", f"{result['closest_distance']:.1%}")
+                    st.metric("Score", f"⭐ {closest_ob.score:.1f}")
+
+                with col3:
+                    st.metric("🔺 Zone Top", f"${closest_ob.top:,.4f}")
+                    st.metric("🔻 Zone Bottom", f"${closest_ob.bottom:,.4f}")
+
+                # Additional row for stop loss and take profit
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Stop Loss", f"${closest_ob.stop_loss:,.4f}")
+                with col2:
+                    st.metric("Take Profit 1", f"${closest_ob.take_profit_1:,.4f}")
+                with col3:
+                    st.metric("Take Profit 2", f"${closest_ob.take_profit_2:,.4f}")
+
+                # Trading recommendation
+                if closest_ob.ob_type.lower() == 'bullish':
+                    st.success(f"🟢 **BUY SETUP**: Enter near ${closest_ob.entry_price:,.4f}")
+                else:
+                    st.error(f"🔴 **SELL SETUP**: Enter near ${closest_ob.entry_price:,.4f}")
+
+                # Confluence factors
+                if hasattr(closest_ob, 'confluence_factors') and closest_ob.confluence_factors:
+                    st.write(f"**Confluence**: {', '.join(closest_ob.confluence_factors)}")
+    else:
+        st.info("📍 No immediate trading opportunities. All Order Blocks are >2% away from current price.")
+
+
+def display_detailed_view(results):
+    """Display detailed view of multi-pair results."""
+    st.subheader("📋 Detailed Order Block Analysis")
+
+    for result in results:
+        with st.expander(f"📊 {result['symbol']} - {result['total_obs']} Order Blocks"):
+            # Pair summary
+            col1, col2, col3, col4 = st.columns(4)
+
+            with col1:
+                st.metric("Current Price", f"${result['current_price']:,.4f}")
+            with col2:
+                st.metric("Order Blocks", result['total_obs'])
+            with col3:
+                st.metric("Avg Score", f"⭐ {result['avg_score']:.1f}")
+            with col4:
+                st.metric("Data Source", result['source'].upper())
+
+            # Order Blocks table
+            st.write("**Order Blocks:**")
+
+            ob_data = []
+            for i, ob in enumerate(result['order_blocks'][:10], 1):  # Show top 10
+                distance = abs(result['current_price'] - ob.entry_price) / result['current_price']
+
+                ob_data.append({
+                    '#': i,
+                    'Type': f"{'🟢' if ob.ob_type.lower() == 'bullish' else '🔴'} {ob.ob_type.upper()}",
+                    'Entry': f"${ob.entry_price:,.4f}",
+                    '🔺 Top': f"${ob.top:,.4f}",
+                    '🔻 Bottom': f"${ob.bottom:,.4f}",
+                    'Zone Range': f"${abs(ob.top - ob.bottom):,.4f}",
+                    'Score': f"⭐ {ob.score:.1f}",
+                    'Distance': f"{distance:.1%}",
+                    'Status': getattr(ob, 'status', 'ACTIVE'),
+                    'Time': ob.timestamp.split('T')[0] if 'T' in ob.timestamp else ob.timestamp
+                })
+
+            if ob_data:
+                import pandas as pd
+                ob_df = pd.DataFrame(ob_data)
+                st.dataframe(ob_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("No Order Blocks found for this pair")
 
 
 if __name__ == "__main__":

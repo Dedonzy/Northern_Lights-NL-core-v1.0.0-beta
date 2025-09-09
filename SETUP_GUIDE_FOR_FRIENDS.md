@@ -236,7 +236,7 @@ If your friend encounters issues:
 □ Run: pip install -r requirements.txt
 □ Get TwelveData API key (free)
 □ Edit config/config.toml with API key
-□ Run: streamlit run streamlit_dashboard.py --server.port 8520
+□ Run: streamlit run streamlit_dashboard.py --server.port 8522
 □ Open: http://localhost:8520
 □ Test Order Block analysis on EUR/USD 4h
 □ Enjoy professional Order Block trading! 🚀
